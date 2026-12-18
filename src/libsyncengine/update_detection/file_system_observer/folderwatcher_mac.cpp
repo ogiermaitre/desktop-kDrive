@@ -27,9 +27,9 @@ FolderWatcher_mac::FolderWatcher_mac(LocalFileSystemObserverWorker *parent, cons
     FolderWatcher(parent, path),
     _stream(nullptr) {}
 
-static void callback([[maybe_unused]] ConstFSEventStreamRef streamRef, void *clientCallBackInfo, size_t numEvents,
-                     void *eventPathsVoid, const FSEventStreamEventFlags eventFlags[],
-                     [[maybe_unused]] const FSEventStreamEventId eventIds[]) {
+void FolderWatcher_mac::callback([[maybe_unused]] ConstFSEventStreamRef streamRef, void *clientCallBackInfo, size_t numEvents,
+                                 void *eventPathsVoid, const FSEventStreamEventFlags eventFlags[],
+                                 [[maybe_unused]] const FSEventStreamEventId eventIds[]) {
     auto *fw = reinterpret_cast<FolderWatcher_mac *>(clientCallBackInfo);
     if (!fw) {
         // Should never happen
@@ -48,7 +48,14 @@ static void callback([[maybe_unused]] ConstFSEventStreamRef streamRef, void *cli
 
     std::list<std::pair<std::filesystem::path, OperationType>> paths;
     const auto eventPaths = static_cast<CFArrayRef>(eventPathsVoid);
+    FSEventStreamEventFlags lostChangesFlags = kFSEventStreamEventFlagNone;
     for (int i = 0; i < static_cast<int>(numEvents); ++i) {
+        if (eventFlags[i] & kFSEventStreamEventFlagMustScanSubDirs) {
+            // This event does not describe a change, it reports that others were dropped or coalesced.
+            lostChangesFlags |= eventFlags[i];
+            continue;
+        }
+
         auto opType = FolderWatcher_mac::getOpType(eventFlags[i]);
         if (!(eventFlags[i] & interestingFlags)) {
             // Ignore changes that does not appear in interestingFlags
@@ -84,6 +91,9 @@ static void callback([[maybe_unused]] ConstFSEventStreamRef streamRef, void *cli
             free(pathBuf);
         }
     }
+
+    // Invalidate the snapshot first, so that the other changes of this batch are not applied to an outdated snapshot.
+    if (lostChangesFlags != kFSEventStreamEventFlagNone) fw->changesLost(lostChangesFlags);
 
     if (!paths.empty()) {
         if (const auto exitInfo = fw->doNotifyParent(paths); exitInfo.code() != ExitCode::Ok) {
@@ -130,6 +140,19 @@ ExitInfo FolderWatcher_mac::doNotifyParent(const std::list<std::pair<std::filesy
     }
 
     return ExitCode::Ok;
+}
+
+// FSEvents drops events when they are not consumed fast enough. It then asks for a recursive scan with `MustScanSubDirs`; the
+// `UserDropped` and `KernelDropped` flags only tell where the loss occurred.
+void FolderWatcher_mac::changesLost(const FSEventStreamEventFlags eventFlags) {
+    if (_stop || !_parent) return;
+
+    LOG_WARN(_logger, "FSEvents changes were lost (user dropped: "
+                              << static_cast<bool>(eventFlags & kFSEventStreamEventFlagUserDropped)
+                              << ", kernel dropped: " << static_cast<bool>(eventFlags & kFSEventStreamEventFlagKernelDropped)
+                              << "). Invalidating the local snapshot.");
+    _parent->invalidateSnapshot();
+    sentry::Handler::captureMessage(sentry::Level::Warning, "FolderWatcher_mac::changesLost", "FSEvents changes were lost.");
 }
 
 OperationType FolderWatcher_mac::getOpType(const FSEventStreamEventFlags eventFlags) {

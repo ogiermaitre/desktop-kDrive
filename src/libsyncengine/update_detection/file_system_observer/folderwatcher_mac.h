@@ -42,8 +42,14 @@ class FolderWatcher_mac : public FolderWatcher {
         std::mutex _streamMutex;
 
     private:
+        static void callback(ConstFSEventStreamRef streamRef, void *clientCallBackInfo, size_t numEvents, void *eventPathsVoid,
+                             const FSEventStreamEventFlags eventFlags[], const FSEventStreamEventId eventIds[]);
+        void changesLost(FSEventStreamEventFlags eventFlags);
+
         FSEventStreamRef _stream;
         CFRunLoopRef _ref;
+
+        friend class TestFolderWatcher_mac;
 };
 
 } // namespace KDC
